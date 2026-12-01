@@ -155,9 +155,12 @@ All captures are 16:9, taken in 240p with hardware AA and the HUD overlays turne
 | ![](docs/img/shot3.png) | ![](docs/img/shot4.png) |
 | ![](docs/img/shot5.png) | ![](docs/img/shot6.png) |
 
-## License
+## License & attribution
 
-This project is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** — see [`LICENSE`](LICENSE) for details. Built with [libdragon](https://github.com/DragonMinded/libdragon) (Unlicense) and [tiny3d](https://github.com/HailToDodongo/tiny3d) (MIT).
+This project is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) for details.
+
+- **Upstream engine & decompiled C game source:** [nativeshvc](https://github.com/jeff-strutb/nativeshvc) by **Jeffrey Wilbur** (Strut B, LLC), Copyright © 2026 (AGPL-3.0)
+- **N64 SDK & 3D rendering:** [libdragon](https://github.com/DragonMinded/libdragon) (Unlicense) and [tiny3d](https://github.com/HailToDodongo/tiny3d) (MIT)
 
 ---
 
