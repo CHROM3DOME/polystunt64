@@ -44,6 +44,7 @@ Download the converter for your platform from [`bin/`](bin/):
 |---|---|
 | Windows x86-64 | [`bin/windows-x86_64/ps64conv.exe`](bin/windows-x86_64/ps64conv.exe) |
 | Linux x86-64 (static, any distro) | [`bin/linux-x86_64/ps64conv`](bin/linux-x86_64/ps64conv) |
+| Linux ARM64 / aarch64 (static, any distro) | [`bin/linux-aarch64/ps64conv`](bin/linux-aarch64/ps64conv) |
 
 **Windows:** drag your cartridge file onto `ps64conv.exe`, or run it from a terminal:
 
@@ -130,7 +131,8 @@ This builds `engine/polystunt64.z64` with a 1 MiB zeroed `PS64-CART-SLOT-V1` pla
 
 ```
 bin/
-  linux-x86_64/ps64conv          static Linux binary
+  linux-x86_64/ps64conv          static Linux x86-64 binary
+  linux-aarch64/ps64conv         static Linux ARM64 binary
   windows-x86_64/ps64conv.exe    Windows binary
 converter/
   ps64conv.c                     converter source

@@ -12,6 +12,7 @@ cart.dat
 *.lib
 ps64conv
 !bin/linux-x86_64/ps64conv
+!bin/linux-aarch64/ps64conv
 .zig-cache/
 zig-cache/
 zig-out/
