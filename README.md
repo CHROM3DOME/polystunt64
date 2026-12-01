@@ -115,6 +115,17 @@ cd converter
 cc -O2 -o ps64conv ps64conv.c
 ```
 
+## Building the N64 engine from source
+
+The N64 engine source is in [`engine/`](engine/). It builds with the [libdragon](https://github.com/DragonMinded/libdragon) (unstable/preview) MIPS64 toolchain and [tiny3d](https://github.com/HailToDodongo/tiny3d) (`N64_INST` pointing to your toolchain/SDK install):
+
+```sh
+cd engine
+make base -j$(nproc)
+```
+
+This builds `engine/polystunt64.z64` with a 1 MiB zeroed `PS64-CART-SLOT-V1` placeholder in `filesystem/cart.dat`. (To build a directly playable ROM locally, place your own extracted data into `engine/filesystem/cart.dat` and run `make`.)
+
 ## Repository layout
 
 ```
@@ -127,6 +138,10 @@ converter/
   rom_meta.h                     slot offset and expected hashes
   polystunt64_base.z64           code-only engine ROM (no game data)
   build.sh                       cross-build script (Zig)
+engine/
+  Makefile                       N64 engine build (libdragon + tiny3d)
+  src/                           core engine, 3D renderer, audio, race logic
+  n64_port/                      N64 launcher, RSP/RDP/tiny3d backend, audio
 docs/img/                        screenshots
 ```
 

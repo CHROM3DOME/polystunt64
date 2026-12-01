@@ -1,0 +1,620 @@
+/*
+ * fx_tween.c: the race's pictures between two steps (plan stage 10,
+ * "Stage 10's 3D": in-between pictures).
+ *
+ * The race runs a whole step every 6 updates (4 on the course menu). A
+ * picture at t of the way through a step's wait is drawn from the state
+ * between the last step's end and this one's: the places and angles of
+ * the cameras, the objects and the FX chip's records are set t of the way
+ * from one to the other, the picture's part of a step is run (the race's
+ * code: the view, the objects' draw records, the sort, the frame program),
+ * and everything is put back. Nothing the game keeps is changed by a
+ * picture.
+ *
+ * At t = 0 the picture is the last step's end, so a step's own end shows a
+ * step late, as the original's picture showed after its step's frames.
+ */
+#include <string.h>
+
+#include "fx/fx.h"
+#include "fx/fx_draw.h"
+#include "fx/fx_far.h"
+#include "fx/fx_tween.h"
+#include "fx/fx_view.h"
+#include "object/object.h"
+#include "pause/pause.h"
+#include "race/race.h"
+#include "system/perf.h"
+#include "system/state.h"
+
+/* Further than a step moves a thing: a place set anew (a reset, a new
+   object), kept at the step's end rather than drawn on the way. */
+#define FAR 0x0800
+
+#ifdef N64
+#define TWEEN_END_FX_BYTES  0x3000u
+#define TWEEN_KEPT_FX_BYTES 0x4000u
+#else
+#define TWEEN_END_FX_BYTES  (sizeof fx_ram)
+#define TWEEN_KEPT_FX_BYTES (sizeof fx_ram)
+#endif
+
+typedef struct {
+    ObjectTable objects;
+    Camera cameras[2];
+    uint8_t fx[TWEEN_END_FX_BYTES];
+} Ends;
+
+static Ends ends[2];                    /* the last two steps' ends */
+static int last = -1, steps;            /* the newer of the two; how many kept */
+#ifdef N64
+static uint32_t tween_tick = 0;
+#endif
+
+/* the whole state while a picture between is drawn */
+static struct {
+    Game g;
+    ObjectTable objects;
+    Camera cameras[2];
+    uint8_t fx[TWEEN_KEPT_FX_BYTES];
+    FxState fxs;
+} kept;
+static int drawing;
+/* the pictures between's backdrop angles, each panel's (BackdropAnglesFromView's
+   $06CF and $06CD as the picture's part left them), for the hills under them */
+static struct {
+    int on;
+    uint16_t heading[2], pitch[2];
+} view;
+
+int fx_tween_backdrop_angles(uint16_t heading[2], uint16_t pitch[2])
+{
+    if (!view.on)
+        return 0;
+    heading[0] = view.heading[0];
+    heading[1] = view.heading[1];
+    pitch[0] = view.pitch[0];
+    pitch[1] = view.pitch[1];
+    return 1;
+}
+
+static void keep_end(Ends *e)
+{
+#ifdef N64
+    extern uint8_t g_n64_micro_prof;
+    extern uint32_t g_p_up_ke;
+#ifdef N64_MICRO_PROF
+    const int _prof_on = 1;
+#else
+    const int _prof_on = __builtin_expect(g_n64_micro_prof, 0);
+#endif
+    uint32_t _k0 = 0;
+    if (_prof_on) __asm__ volatile("mfc0 %0, $9" : "=r"(_k0));
+    memcpy(e->objects.bytes, objects.bytes, sizeof objects.bytes);
+    e->objects.used_head = objects.used_head;
+    memcpy(e->objects.slot_changes, objects.slot_changes, sizeof objects.slot_changes);
+    ObjectsKeptForPictures(&e->objects);
+    memcpy(e->cameras, cameras, sizeof e->cameras);
+    memcpy(e->fx + 0x1000, fx_ram + 0x1000, 0x1400);
+    if (_prof_on) { uint32_t _k1; __asm__ volatile("mfc0 %0, $9" : "=r"(_k1)); g_p_up_ke += (_k1 - _k0); }
+#else
+    memcpy(&e->objects, &objects, sizeof objects);
+    ObjectsKeptForPictures(&e->objects);    /* a car's tyres where this end drew them (object/draw_list.c) */
+    memcpy(e->cameras, cameras, sizeof e->cameras);
+    memcpy(e->fx, fx_ram, TWEEN_END_FX_BYTES);
+#endif
+}
+
+void fx_tween_step_end(void)
+{
+    fx_draw_step_end();
+#ifdef N64
+    tween_tick = 0;
+#endif
+    last = last < 0 ? 0 : !last;
+    keep_end(&ends[last]);
+    if (steps < 2)
+        steps++;
+}
+
+void fx_tween_reset(void)
+{
+    last = -1;
+    steps = 0;
+#ifdef N64
+    tween_tick = 0;
+#endif
+    view.on = 0;
+    fx_draw_tween_off();
+}
+
+#ifdef N64
+int fx_tween_skip_step_3d(void)
+{
+    return !drawing && steps >= 2 && !g.split_screen && !race_overhead_on();
+}
+#endif
+
+/* A word t of the way from a to b: a place (kept at b when it moved
+   further than a step moves anything) or an angle (the short way round). */
+static uint16_t place_between(uint16_t a, uint16_t b, float t)
+{
+#ifdef N64
+    if (a == b)
+        return a;
+#endif
+    int d = (int16_t)(uint16_t)(b - a);
+
+    if (d > FAR || d < -FAR)
+        return b;
+    return (uint16_t)(a + (int)((float)d * t + (d < 0 ? -0.5f : 0.5f)));
+}
+
+static uint16_t angle_between(uint16_t a, uint16_t b, float t)
+{
+#ifdef N64
+    if (a == b)
+        return a;
+#endif
+    int d = (int16_t)(uint16_t)(b - a);
+
+    return (uint16_t)(a + (int)((float)d * t + (d < 0 ? -0.5f : 0.5f)));
+}
+
+/* An angle byte t of the way, the short way round, in 256ths of a byte:
+   the byte, and its fraction in *frac. */
+static uint8_t angle8_between(uint8_t a, uint8_t b, float t, uint8_t *frac)
+{
+#ifdef N64
+    if (a == b) {
+        *frac = 0;
+        return a;
+    }
+#endif
+    int d = (int8_t)(uint8_t)(b - a);
+    int v = a * 256 + (int)((float)d * 256.0f * t + (d < 0 ? -0.5f : 0.5f));
+
+    *frac = (uint8_t)v;
+    return (uint8_t)(v >> 8);
+}
+
+/* the objects' angle fractions in the picture between drawn now, and those
+   of the draw records the picture's part made from them */
+static uint8_t object_frac[OBJECT_COUNT][3];
+static uint8_t record_frac[64][3], current_frac[3];
+static int fractions_on;
+static float picture_t;              /* the picture being drawn between steps: its t */
+
+void fx_angle_record(uint16_t record)
+{
+    unsigned i;
+
+    record = fx_far_original(record);   /* in a far or parked pass, the near record the slot holds (0: none) */
+    i = (uint16_t)(record - 0x0AAA) / 30u;
+    if (!fractions_on || !record || (uint16_t)(record - 0x0AAA) % 30u || i >= 64) {
+        current_frac[0] = current_frac[1] = current_frac[2] = 0;
+        return;
+    }
+    memcpy(current_frac, record_frac[i], 3);
+}
+
+uint8_t fx_angle_fraction(int axis)
+{
+    return fractions_on ? current_frac[axis] : 0;
+}
+
+static uint16_t get16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+
+/* Each draw record the picture's part built (ObjectDrawListBuild: the
+   model at +$08, the angle bytes at +$04, the place at +$12/+$10/+$14, as
+   the view sees it unless bit 7 of the object's +$24) given its object's
+   fractions: the object of the same model, angles and place. */
+static uint16_t frac_slots[OBJECT_COUNT];
+static int n_frac_slots = 0;
+
+static void records_take_fractions(void)
+{
+    int i, k;
+
+    memset(record_frac, 0, sizeof record_frac);
+#ifdef N64
+    if (!n_frac_slots)
+        return;
+    for (i = 0; i < g.frame_record_count && i < 64; i++) {
+        const uint8_t *r = g.frame_records + 30 * i;
+
+        for (int si = 0; si < n_frac_slots; si++) {
+            int k2 = frac_slots[si];
+            const Object *o = &objects.object[k2];
+            int absolute = (o->draw_flags & 0x80) != 0;
+
+            if (get16(r + 0x08) != o->model || r[0x04] != o->pitch || r[0x05] != o->heading || r[0x06] != o->roll)
+                continue;
+            if (get16(r + 0x12) != (uint16_t)(absolute ? o->x : o->x - g.view_pos[0])
+                || get16(r + 0x14) != (uint16_t)(absolute ? o->z : o->z - g.view_pos[2]))
+                continue;
+            memcpy(record_frac[i], object_frac[k2], 3);
+            break;
+        }
+    }
+    return;
+#endif
+    for (i = 0; i < g.frame_record_count && i < 64; i++) {
+        const uint8_t *r = g.frame_records + 30 * i;
+
+        for (k = 0; k < OBJECT_COUNT; k++) {
+            const Object *o = &objects.object[k];
+            int absolute = (o->draw_flags & 0x80) != 0;
+
+            if (!(object_frac[k][0] | object_frac[k][1] | object_frac[k][2]))
+                continue;
+            if (get16(r + 0x08) != o->model || r[0x04] != o->pitch || r[0x05] != o->heading || r[0x06] != o->roll)
+                continue;
+            if (get16(r + 0x12) != (uint16_t)(absolute ? o->x : o->x - g.view_pos[0])
+                || get16(r + 0x14) != (uint16_t)(absolute ? o->z : o->z - g.view_pos[2]))
+                continue;
+            memcpy(record_frac[i], object_frac[k], 3);
+            break;
+        }
+    }
+}
+
+static uint16_t rd(const uint8_t *m, uint16_t a) { return (uint16_t)(m[a] | m[(uint16_t)(a + 1)] << 8); }
+
+static void wr(uint8_t *m, uint16_t a, uint16_t v)
+{
+    m[a] = (uint8_t)v;
+    m[(uint16_t)(a + 1)] = (uint8_t)(v >> 8);
+}
+
+/* The places and angles are set from the last two kept step ends, not
+   from the state as it stands: while a pause holds a step, the state has
+   gone on into the held step (its physics, objects and frame program have
+   run before PauseOnStart), and the picture must stay the last step's. At
+   a step's end the two are the same. */
+
+/* The FX chip records (the list at $2332, by +$04) and a car's parts (+$3E,
+   by +$34): places +$1E-$22, a record's angles +$24-$28. A record is the
+   same thing at both ends when it is in the list at the same address. */
+static void records_between(const uint8_t *was, const uint8_t *end, float t)
+{
+    uint16_t rec;
+    int n;
+
+#ifdef N64
+    if (t >= 0.9999f) {
+        if (fx_ram != end) {
+            for (rec = rd(end, FX_RECORDS), n = 0; rec >= 0x1000 && rec < 0x2400 && n < 96; rec = rd(end, (uint16_t)(rec + FXREC_ALL_NEXT)), n++) {
+                uint16_t part;
+                int m;
+                memcpy(fx_ram + rec + FXREC_HALF_X, end + rec + FXREC_HALF_X, 12);
+                for (part = rd(end, (uint16_t)(rec + FXCAR_PARTS)), m = 0; part >= 0x1000 && part < 0x2400 && m < 8;
+                     part = rd(end, (uint16_t)(part + FXPART_NEXT)), m++)
+                    memcpy(fx_ram + part + FXREC_HALF_X, end + part + FXREC_HALF_X, 6);
+            }
+        }
+        return;
+    }
+#endif
+
+    for (rec = rd(end, FX_RECORDS), n = 0; rec >= 0x1000 && rec < 0x2400 && n < 96; rec = rd(end, (uint16_t)(rec + FXREC_ALL_NEXT)), n++) {
+        uint16_t part;
+        int i, m;
+
+        for (i = 0; i < 3; i++) {
+            uint16_t a = (uint16_t)(rec + FXREC_HALF_X + 2 * i), b = (uint16_t)(rec + FXREC_HEADING + 2 * i);
+
+            wr(fx_ram, a, place_between(rd(was, a), rd(end, a), t));
+            wr(fx_ram, b, angle_between(rd(was, b), rd(end, b), t));
+        }
+        for (part = rd(end, (uint16_t)(rec + FXCAR_PARTS)), m = 0; part >= 0x1000 && part < 0x2400 && m < 8;
+             part = rd(end, (uint16_t)(part + FXPART_NEXT)), m++)
+            for (i = 0; i < 3; i++) {
+                uint16_t a = (uint16_t)(part + FXREC_HALF_X + 2 * i);
+
+                wr(fx_ram, a, place_between(rd(was, a), rd(end, a), t));
+            }
+    }
+}
+
+/* An object is the same thing at both ends, and still now, when its slot
+   has had no object made in it or freed from it between (the objects'
+   count of each slot's changes) and holds the same model and record. An
+   object made during the step is drawn at its place as it stands. */
+#ifdef N64
+static int kept_saved = 0;
+static int kept_full = 0;
+static struct { uint16_t idx, x, y, z; uint8_t p, h, r; } d_obj[OBJECT_COUNT];
+static int n_d_obj = 0;
+static struct { uint16_t addr; uint8_t data[12]; } d_rec[96];
+static int n_d_rec = 0;
+static struct { uint16_t addr; uint8_t data[6]; } d_part[256];
+static int n_d_part = 0;
+#endif
+
+static void objects_between(const ObjectTable *was, const ObjectTable *end, float t)
+{
+    int k;
+
+#ifdef N64
+    n_frac_slots = 0;
+    if (t >= 0.9999f) {
+        memset(object_frac, 0, sizeof object_frac);
+        if (&objects != end)
+            memcpy(&objects, end, sizeof objects);
+        return;
+    }
+#endif
+
+#ifdef N64
+    int di = 0;
+    for (;;) {
+        if (kept_saved && !kept_full) {
+            if (di >= n_d_obj) break;
+            k = d_obj[di++].idx;
+        } else {
+            if (di >= OBJECT_COUNT) break;
+            k = di++;
+        }
+#else
+    for (k = 0; k < OBJECT_COUNT; k++) {
+#endif
+        Object *o = &objects.object[k];
+        const Object *w = &was->object[k], *e = &end->object[k];
+
+        object_frac[k][0] = object_frac[k][1] = object_frac[k][2] = 0;
+#ifdef N64
+        if (!e->model && !e->handler)
+            continue;
+#endif
+        if (was->slot_changes[k] != end->slot_changes[k] || end->slot_changes[k] != objects.slot_changes[k]
+            || w->model != e->model || w->record != e->record || o->model != e->model)
+            continue;
+        o->x = place_between(w->x, e->x, t);
+        o->y = place_between(w->y, e->y, t);
+        o->z = place_between(w->z, e->z, t);
+        {                               /* the circling pieces back on their circle (object/animate.c) */
+            int16_t add[3];
+
+            if (ObjectOrbitBetween(k, was, end, t, add)) {
+                o->x = (uint16_t)(o->x + add[0]);
+                o->y = (uint16_t)(o->y + add[1]);
+                o->z = (uint16_t)(o->z + add[2]);
+            }
+        }
+        o->pitch = angle8_between(w->pitch, e->pitch, t, &object_frac[k][0]);
+        o->heading = angle8_between(w->heading, e->heading, t, &object_frac[k][1]);
+        o->roll = angle8_between(w->roll, e->roll, t, &object_frac[k][2]);
+#ifdef N64
+        if (object_frac[k][0] | object_frac[k][1] | object_frac[k][2])
+            frac_slots[n_frac_slots++] = (uint16_t)k;
+#endif
+    }
+}
+
+static void cameras_between(const Camera *was, const Camera *end, float t)
+{
+    int c;
+
+    for (c = 0; c < 2; c++) {
+        Camera *cam = &cameras[c];
+
+        if (end[c].object != was[c].object || cam->object != end[c].object)
+            continue;
+        cam->x = place_between(was[c].x, end[c].x, t);
+        cam->y = place_between(was[c].y, end[c].y, t);
+        cam->z = place_between(was[c].z, end[c].z, t);
+        cam->pitch = angle_between(was[c].pitch, end[c].pitch, t);
+        cam->turn = angle_between(was[c].turn, end[c].turn, t);
+        cam->roll = angle_between(was[c].roll, end[c].roll, t);
+    }
+}
+
+int fx_tween_begin(float t)
+{
+    const Ends *was, *end;
+
+    /* The overhead view (race/overhead.c) draws from a screen's first step
+       on, from that step's end alone (the progress is then 1): the step's
+       own picture is the game camera's. */
+    if (drawing || steps < (race_overhead_on() ? 1 : 2))
+        return 0;
+    if (t < 0)
+        t = 0;
+    if (t > 1)
+        t = 1;
+    end = &ends[last];
+    was = steps < 2 ? end : &ends[!last];
+    picture_t = t;
+    drawing = 1;
+#ifdef N64
+    kept_saved = !(t >= 0.9999f && !pause_holding());
+    if (kept_saved) {
+#ifdef N64_MICRO_PROF
+        extern uint32_t g_p_tw_sav;
+        uint32_t _tw0;
+        __asm__ volatile("mfc0 %0, $9" : "=r"(_tw0));
+#endif
+        kept_full = pause_holding();
+        if (kept_full) {
+            memcpy(&kept.g, &g, sizeof g);
+            memcpy(&kept.objects, &objects, sizeof objects);
+            memcpy(kept.cameras, cameras, sizeof kept.cameras);
+            memcpy(kept.fx, fx_ram, TWEEN_KEPT_FX_BYTES);
+            kept.fxs = fxs;
+        } else {
+            memcpy(kept.cameras, cameras, sizeof kept.cameras);
+            kept.fxs = fxs;
+            n_d_obj = 0;
+            for (ObjRef ref = end->objects.used_head; ref && n_d_obj < OBJECT_COUNT; ) {
+                int k = (int)((uint32_t)(ref - 1u) / OBJECT_SIZE);
+                const Object *e = (const Object *)(end->objects.bytes + ref - 1u);
+                ref = e->next;
+                if ((unsigned)k >= OBJECT_COUNT || (!e->model && !e->handler)) continue;
+                const Object *w = &was->objects.object[k];
+                if (w->x == e->x && w->y == e->y && w->z == e->z &&
+                    w->pitch == e->pitch && w->heading == e->heading && w->roll == e->roll &&
+                    !e->orbiter.centre)
+                    continue;
+                const Object *o = &objects.object[k];
+                d_obj[n_d_obj].idx = (uint16_t)k;
+                d_obj[n_d_obj].x = o->x; d_obj[n_d_obj].y = o->y; d_obj[n_d_obj].z = o->z;
+                d_obj[n_d_obj].p = o->pitch; d_obj[n_d_obj].h = o->heading; d_obj[n_d_obj].r = o->roll;
+                n_d_obj++;
+            }
+            n_d_rec = 0;
+            n_d_part = 0;
+            uint16_t rec;
+            int n;
+            for (rec = rd(end->fx, FX_RECORDS), n = 0; rec >= 0x1000 && rec < 0x2400 && n < 96;
+                 rec = rd(end->fx, (uint16_t)(rec + FXREC_ALL_NEXT)), n++) {
+                d_rec[n_d_rec].addr = (uint16_t)(rec + FXREC_HALF_X);
+                memcpy(d_rec[n_d_rec].data, fx_ram + rec + FXREC_HALF_X, 12);
+                n_d_rec++;
+                uint16_t part;
+                int m;
+                for (part = rd(end->fx, (uint16_t)(rec + FXCAR_PARTS)), m = 0;
+                     part >= 0x1000 && part < 0x2400 && m < 8 && n_d_part < 256;
+                     part = rd(end->fx, (uint16_t)(part + FXPART_NEXT)), m++) {
+                    d_part[n_d_part].addr = (uint16_t)(part + FXREC_HALF_X);
+                    memcpy(d_part[n_d_part].data, fx_ram + part + FXREC_HALF_X, 6);
+                    n_d_part++;
+                }
+            }
+        }
+#ifdef N64_MICRO_PROF
+        extern uint32_t g_p_tw_sav, g_p_tw_obj, g_p_tw_rec;
+        uint32_t _tw1, _tw2, _tw3;
+        __asm__ volatile("mfc0 %0, $9" : "=r"(_tw1));
+        g_p_tw_sav += (_tw1 - _tw0);
+        cameras_between(was->cameras, end->cameras, t);
+        objects_between(&was->objects, &end->objects, t);
+        __asm__ volatile("mfc0 %0, $9" : "=r"(_tw2)); g_p_tw_obj += (_tw2 - _tw1);
+        records_between(was->fx, end->fx, t);
+        __asm__ volatile("mfc0 %0, $9" : "=r"(_tw3)); g_p_tw_rec += (_tw3 - _tw2);
+#else
+        cameras_between(was->cameras, end->cameras, t);
+        objects_between(&was->objects, &end->objects, t);
+        records_between(was->fx, end->fx, t);
+#endif
+    }
+#else
+    memcpy(&kept.g, &g, sizeof g);
+    memcpy(&kept.objects, &objects, sizeof objects);
+    memcpy(kept.cameras, cameras, sizeof kept.cameras);
+    memcpy(kept.fx, fx_ram, TWEEN_KEPT_FX_BYTES);
+    kept.fxs = fxs;
+    cameras_between(was->cameras, end->cameras, t);
+    objects_between(&was->objects, &end->objects, t);
+    records_between(was->fx, end->fx, t);
+#endif
+    fx_draw_tween_on(t);
+    return 1;
+}
+
+void fx_tween_end(void)
+{
+    if (!drawing)
+        return;
+    fx_draw_tween_shown();
+#ifdef N64
+#ifdef N64_MICRO_PROF
+    if (kept_saved) {
+        extern uint32_t g_p_tw_res;
+        uint32_t _tr0; __asm__ volatile("mfc0 %0, $9" : "=r"(_tr0));
+#else
+    if (kept_saved) {
+#endif
+        kept_saved = 0;
+        if (kept_full) {
+            memcpy(&g, &kept.g, sizeof g);
+            memcpy(&objects, &kept.objects, sizeof objects);
+            memcpy(cameras, kept.cameras, sizeof kept.cameras);
+            memcpy(fx_ram, kept.fx, TWEEN_KEPT_FX_BYTES);
+            fxs = kept.fxs;
+        } else {
+            memcpy(cameras, kept.cameras, sizeof kept.cameras);
+            fxs = kept.fxs;
+            for (int i = 0; i < n_d_obj; i++) {
+                Object *o = &objects.object[d_obj[i].idx];
+                o->x = d_obj[i].x; o->y = d_obj[i].y; o->z = d_obj[i].z;
+                o->pitch = d_obj[i].p; o->heading = d_obj[i].h; o->roll = d_obj[i].r;
+            }
+            for (int i = 0; i < n_d_rec; i++)
+                memcpy(fx_ram + d_rec[i].addr, d_rec[i].data, 12);
+            for (int i = 0; i < n_d_part; i++)
+                memcpy(fx_ram + d_part[i].addr, d_part[i].data, 6);
+        }
+#ifdef N64_MICRO_PROF
+        { uint32_t _tr1; __asm__ volatile("mfc0 %0, $9" : "=r"(_tr1)); g_p_tw_res += (_tr1 - _tr0); }
+#endif
+    }
+#else
+    memcpy(&g, &kept.g, sizeof g);
+    memcpy(&objects, &kept.objects, sizeof objects);
+    memcpy(cameras, kept.cameras, sizeof kept.cameras);
+    memcpy(fx_ram, kept.fx, TWEEN_KEPT_FX_BYTES);
+    fxs = kept.fxs;
+#endif
+    drawing = 0;
+}
+
+float fx_tween_t(void)
+{
+    return drawing ? picture_t : -1.0f;
+}
+
+void fx_tween_draw(float between)
+{
+    int panel, panels = 0;
+    uint16_t heading[2], pitch[2];
+
+    nshvc_profile_begin(perf_tween_state);
+    if (!fx_tween_begin(race_step_progress(between))) {
+        nshvc_profile_end();
+        return;
+    }
+    nshvc_profile_end();
+    for (panel = 0; panel < 2; panel++) {
+        /* one player: into the picture shown, whichever buffer it is; the
+           original shows a step's picture only once its uploads are done,
+           a few updates after the step, and the 3D between replaces the
+           whole of either */
+        int picture = !panel && fx_draw_shown_picture() >= 0 ? fx_draw_shown_picture() : fx_draw_step_picture(panel);
+#ifdef N64
+        if (!g.split_screen && picture >= 0)
+            picture = 0;
+#endif
+
+        if (picture < 0 || !RaceViewForPicture(panel)) {
+            fx_view_clear();
+            break;
+        }
+        heading[panel] = g.backdrop_heading;
+        pitch[panel] = g.backdrop_pitch;
+        panels = panel + 1;
+        records_take_fractions();
+        fractions_on = 1;
+        fx_draw_begin(picture);
+        nshvc_profile_begin(perf_frame);
+        (void)FxFrameProgram(0);
+        nshvc_profile_end();
+        fx_draw_flush();
+        fractions_on = 0;
+        fx_view_clear();                /* the panel's own view, if its part set one (race/overhead.c) */
+    }
+    nshvc_profile_begin(perf_tween_state);
+    fx_tween_end();
+    nshvc_profile_end();
+    if (panels) {
+        /* one player's or each player's; one player's in both places */
+        view.on = 1;
+        view.heading[0] = heading[0];
+        view.pitch[0] = pitch[0];
+        view.heading[1] = heading[panels - 1];
+        view.pitch[1] = pitch[panels - 1];
+    }
+    nshvc_profile_begin(perf_compose);
+    fx_draw_recompose();
+    nshvc_profile_end();
+}

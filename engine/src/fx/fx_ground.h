@@ -1,0 +1,36 @@
+/*
+ * fx_ground.h: the race's ground and water as a surface (fx/fx_ground.c).
+ */
+#ifndef PS64_FX_GROUND_H
+#define PS64_FX_GROUND_H
+
+#include "fx/fx_real.h"
+
+/* The surface of the course into the picture being drawn: the frame
+   program's first drawing after the screen clear (render/frame.c). */
+void fx_ground_draw(void);
+/* A view-space depth as the land's depth in the draw list: in (0, 0.998),
+   nearer smaller, one over the depth linear across the screen. */
+/* The tunnels' rock (fx_ground.c): each object's drawing, as it begins
+   (fx_far_record, its halvings `shift`), and the end of the one before and
+   of each list of objects. */
+void fx_ground_object_begin(uint16_t record, int shift);
+void fx_ground_object_end(void);
+#ifdef N64
+int  fx_ground_is_tunnel_shape(uint16_t shape);
+int  fx_ground_is_cap_shape(uint16_t shape);
+int  fx_ground_want_back_shape(uint16_t shape);
+#endif
+/* A course's ground faces (Course 08's khaki verges): whether a flat
+   face of palette entry `entry` is one, and its colour at a corner `depth`
+   from the eye on screen row `row` of picture `panel` (fx_draw.c draws such
+   faces in their corners' colours). */
+int fx_ground_verge(uint8_t entry);
+/* Whether the course's tunnels keep the sky: every course's but Aqua
+   Tunnel's, whose sealed tube keeps the original's underwater backdrop;
+   their mouths open onto the outside, where the original turned the
+   backdrop black (video/palette.c HudColourStep). */
+int fx_ground_tunnel_sky(void);
+uint32_t fx_ground_verge_colour(uint8_t entry, fx_real depth, float row, int panel);
+
+#endif
