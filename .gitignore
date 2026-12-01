@@ -1,0 +1,17 @@
+# never commit game data or converted ROMs
+*.sfc
+*.smc
+*.fig
+*.swc
+polystunt64.z64
+cart.dat
+# build leftovers
+*.o
+*.obj
+*.pdb
+*.lib
+ps64conv
+!bin/linux-x86_64/ps64conv
+.zig-cache/
+zig-cache/
+zig-out/

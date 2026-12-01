@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.z64 binary
+*.png binary
+*.exe binary
+bin/** binary
+*.bat text eol=crlf
